@@ -12,6 +12,7 @@ import std.json;
 import std.math;
 import std.net.curl;
 import std.parallelism;
+import process = std.process;
 import std.path;
 import std.uni;
 import std.uuid;
@@ -32,9 +33,10 @@ import provision;
 import provision.androidlibrary;
 
 __gshared string libraryPath;
+__gshared string provisioningPath;
 
 enum brandingCode = format!"anisette-v3-server v%s"(provisionVersion);
-enum clientInfo = "<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>";
+enum clientInfo = "<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 enum dsId = -2;
 
 __gshared ADI v1Adi;
@@ -69,8 +71,8 @@ int main(string[] args) {
 		"p|port", format!"The port to bind to (default: %s)"(port), &port,
 		"a|adi-path", format!"Where the provisioning information should be stored on the computer for anisette-v1 backwards compat (default: %s)"(configurationPath), &configurationPath,
 		"timeout", format!"Timeout duration for Anisette V3 in milliseconds (default: %d)"(timeoutMsecs), &timeoutMsecs,
-		"private-key", "Path to the PEM-formatted private key file for HTTPS support (requires --cert-chain)", &certificateChainPath,
-		"cert-chain", "Path to the PEM-formatted certificate chain file for HTTPS support (requires --private-key)", &privateKeyPath,
+		"private-key", "Path to the PEM-formatted private key file for HTTPS support (requires --cert-chain)", &privateKeyPath,
+		"cert-chain", "Path to the PEM-formatted certificate chain file for HTTPS support (requires --private-key)", &certificateChainPath,
 		"skip-server-startup", "If provided the server will skip HTTP binding and instead execute only initial configuration (if needed).", &skipServerStartup,
 	);
 
@@ -92,11 +94,10 @@ int main(string[] args) {
 
 	libraryPath = configurationPath.buildPath("lib");
 
-	string provisioningPathV3 = file.getcwd().buildPath("provisioning");
+	string runtimePath = process.environment.get("RUNTIME_DIRECTORY", process.environment.get("XDG_RUNTIME_DIR", file.getcwd()))
+		.buildPath("anisette-v3");
 
-	if (!file.exists(provisioningPathV3)) {
-		file.mkdir(provisioningPathV3);
-	}
+	provisioningPath = runtimePath.buildPath("provisioning");
 
 	auto coreADIPath = libraryPath.buildPath("libCoreADI.so");
 	auto SSCPath = libraryPath.buildPath("libstoreservicescore.so");
@@ -151,9 +152,11 @@ int main(string[] args) {
 	if (!v1Adi.isMachineProvisioned(dsId)) {
 		log.info("Machine requires provisioning... ");
 
-		ProvisioningSession provisioningSession = new ProvisioningSession(v1Adi, v1Device);
-		provisioningSession.provision(dsId);
-		log.info("Provisioning done!");
+		try {
+			ProvisioningSession provisioningSession = new ProvisioningSession(v1Adi, v1Device);
+			provisioningSession.provision(dsId);
+			log.info("Provisioning done!");
+		} catch (Exception) {}
 	}
 
 	if (skipServerStartup) {
@@ -193,6 +196,12 @@ class AnisetteService {
 		log.info("[<<] anisette-v1 request");
 		auto time = Clock.currTime();
 
+		if (!v1Adi.isMachineProvisioned(dsId)) {
+			ProvisioningSession provisioningSession = new ProvisioningSession(v1Adi, v1Device);
+			provisioningSession.provision(dsId);
+			log.info("Provisioning done!");
+		}
+		
 		auto otp = v1Adi.requestOTP(dsId);
 
 		import std.conv;
@@ -236,23 +245,21 @@ class AnisetteService {
 		auto log = getLogger();
 		log.info("[<<] anisette-v3 /v3/get_headers");
 		string identifier = "(null)";
+		string tmpProvisioningPath;
 		try {
 			import std.uuid;
 			auto json = req.json();
 			ubyte[] identifierBytes = Base64.decode(json["identifier"].to!string());
 			ubyte[] adi_pb = Base64.decode(json["adi_pb"].to!string());
 			identifier = UUID(identifierBytes[0..16]).toString();
+			tmpProvisioningPath = provisioningPath.buildPath(identifier);
 
-			auto provisioningPath = file.getcwd()
-				.buildPath("provisioning")
-				.buildPath(identifier);
-
-			if (file.exists(provisioningPath)) {
-				file.rmdirRecurse(provisioningPath);
+			if (file.exists(tmpProvisioningPath)) {
+				file.rmdirRecurse(tmpProvisioningPath);
 			}
 
-			file.mkdir(provisioningPath);
-			file.write(provisioningPath.buildPath("adi.pb"), adi_pb);
+			file.mkdirRecurse(tmpProvisioningPath);
+			file.write(tmpProvisioningPath.buildPath("adi.pb"), adi_pb);
 
 			GC.disable(); // garbage collector can deallocate ADI parts since it can't find the pointers.
 			scope(exit) {
@@ -261,11 +268,11 @@ class AnisetteService {
 			}
 
 			scope ADI adi = makeGarbageCollectedADI(libraryPath);
-			adi.provisioningPath = provisioningPath;
+			adi.provisioningPath = tmpProvisioningPath;
 			adi.identifier = identifier.toUpper()[0..16];
 
 			auto otp = adi.requestOTP(dsId);
-			file.rmdirRecurse(provisioningPath);
+			file.rmdirRecurse(tmpProvisioningPath);
 
 			JSONValue response = [ // Provision does no longer have a concept of 'request headers'
 				"result": "Headers",
@@ -285,16 +292,8 @@ class AnisetteService {
 			log.info("[>>] anisette-v3 /v3/get_headers error.");
 			res.writeBody(error.toString(JSONOptions.doNotEscapeSlashes), "application/json");
 		} finally {
-			if (file.exists(
-				file.getcwd()
-				.buildPath("provisioning")
-				.buildPath(identifier)
-			)) {
-				file.rmdirRecurse(
-					file.getcwd()
-					.buildPath("provisioning")
-					.buildPath(identifier)
-				);
+			if (file.exists(tmpProvisioningPath)) {
+				file.rmdirRecurse(tmpProvisioningPath);
 			}
 		}
 	}
@@ -348,13 +347,12 @@ class AnisetteService {
 			GC.collect();
 		}
 		scope ADI adi = makeGarbageCollectedADI(libraryPath);
-		auto provisioningPath = file.getcwd()
-			.buildPath("provisioning")
-			.buildPath(identifier);
-		adi.provisioningPath = provisioningPath;
+		auto tmpProvisioningPath = provisioningPath.buildPath(identifier);
+		file.mkdirRecurse(tmpProvisioningPath);
+		adi.provisioningPath = tmpProvisioningPath;
 		scope(exit) {
-			if (file.exists(provisioningPath)) {
-				file.rmdirRecurse(provisioningPath);
+			if (file.exists(tmpProvisioningPath)) {
+				file.rmdirRecurse(tmpProvisioningPath);
 			}
 		}
 		adi.identifier = identifier.toUpper()[0..16];
